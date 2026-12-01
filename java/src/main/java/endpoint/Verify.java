@@ -22,7 +22,8 @@ import java.util.Map;
  * <p>Two checks, and you want both. The creator key is a shared secret on your
  * server; if it leaks, anyone can impersonate Nexus402 to you. The signature is
  * asymmetric (you hold only a public key), and it binds a request to YOUR host
- * and to a 60-second window, so it also stops replays.
+ * and to a 60-second window. The window LIMITS a replay of the same request, it
+ * does not stop one: make your tool's side effects idempotent.
  */
 public final class Verify {
   /** The fixed first line of the response proof's digested bytes. Copy exactly. */

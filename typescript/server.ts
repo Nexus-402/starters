@@ -66,18 +66,24 @@ function runTool(tool: string, args: Record<string, unknown>): ToolAnswer {
 
 function readBody(request: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
+    // ONE buffer that grows, never a list of the pieces: a body sent a byte
+    // at a time would make that list hundreds of times the limit.
+    let body: Buffer = Buffer.allocUnsafe(64 * 1024);
     let size = 0;
     request.on("data", (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size + chunk.length > MAX_BODY_BYTES) {
         reject(new Error("body too large"));
         request.destroy();
         return;
       }
-      chunks.push(chunk);
+      if (size + chunk.length > body.length) {
+        const larger = Buffer.allocUnsafe(Math.max(2 * body.length, size + chunk.length));
+        body.copy(larger, 0, 0, size);
+        body = larger;
+      }
+      size += chunk.copy(body, size);
     });
-    request.on("end", () => resolve(Buffer.concat(chunks)));
+    request.on("end", () => resolve(body.subarray(0, size)));
     request.on("error", reject);
   });
 }

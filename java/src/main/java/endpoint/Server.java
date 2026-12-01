@@ -99,6 +99,11 @@ public final class Server {
     }
     Server endpoint = new Server(registeredHost, creatorKey, keys);
 
+    // Seconds a whole request, headers and body, may take to ARRIVE; your tool's
+    // time is not counted. The default is no limit at all, so a caller that
+    // stops half way would keep its thread for ever. Set before the first
+    // HttpServer is created, which is when the JDK reads it.
+    System.setProperty("sun.net.httpserver.maxReqTime", "30");
     HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
     server.createContext("/", endpoint::handle);
     server.setExecutor(Executors.newCachedThreadPool());
@@ -113,11 +118,14 @@ public final class Server {
         exchange.sendResponseHeaders(405, -1);
         return;
       }
-      byte[] rawBody;
-      try (InputStream in = exchange.getRequestBody()) {
-        rawBody = in.readNBytes(MAX_BODY_BYTES + 1);
-      }
+      // NOT closed here. Closing an unfinished body makes the JDK read up to
+      // 64 KiB more and wait for it, so an oversized request got no prompt 413.
+      // A body read to its end needs no closing.
+      InputStream in = exchange.getRequestBody();
+      byte[] rawBody = in.readNBytes(MAX_BODY_BYTES + 1);
       if (rawBody.length > MAX_BODY_BYTES) {
+        // The rest of the body is unread, so this connection cannot be reused.
+        exchange.getResponseHeaders().set("Connection", "close");
         exchange.sendResponseHeaders(413, -1);
         return;
       }

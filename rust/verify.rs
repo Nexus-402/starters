@@ -86,13 +86,19 @@ impl Endpoint {
             return Err("creator key mismatch".into());
         }
 
-        let seconds: i64 = request
-            .timestamp_header
+        // Digits only, so never a sign; `parse` refuses none and too many.
+        // Nothing is verified yet: anyone can send any timestamp.
+        let timestamp = request.timestamp_header;
+        if !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("timestamp is not an integer".into());
+        }
+        let seconds: i64 = timestamp
             .parse()
             .map_err(|_| "timestamp is not an integer".to_string())?;
         // BOTH directions. Without an upper bound a future-dated request is
         // valid forever; without a lower one a capture replays forever.
-        if (now_unix_seconds - seconds).abs() > SIGNATURE_WINDOW_SECONDS {
+        // `abs_diff` cannot overflow, as a subtraction followed by `abs` can.
+        if now_unix_seconds.abs_diff(seconds) > SIGNATURE_WINDOW_SECONDS.unsigned_abs() {
             return Err("timestamp outside the 60-second window".into());
         }
 

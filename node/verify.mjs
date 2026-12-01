@@ -14,7 +14,8 @@
 // server; if it leaks, anyone can impersonate Nexus402 to you and take free
 // tool calls. The signature is asymmetric — you hold only a public key — and
 // it is also what binds a request to YOUR host and to a 60-second window, so
-// losing it loses replay protection too.
+// losing it loses both. The window LIMITS a replay of the same request, it
+// does not stop one: make your tool's side effects idempotent.
 
 import { createHash, createPublicKey, timingSafeEqual, verify } from "node:crypto";
 

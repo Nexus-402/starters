@@ -93,7 +93,9 @@ def verify_request(
         return False, "creator key mismatch"
 
     timestamp = header("X-Nexus-Timestamp")
-    if not timestamp.isdigit():
+    # ASCII only: isdigit() accepts digits int() does not. And few enough of
+    # them for int(), which raises on thousands. Anyone can send either.
+    if not (timestamp.isascii() and timestamp.isdigit() and len(timestamp) <= 18):
         return False, "timestamp is not an integer"
     # BOTH directions: without an upper bound a future-dated request is valid
     # forever; without a lower one a captured request replays forever.

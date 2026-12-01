@@ -19,7 +19,7 @@ HTTPS and publish it.
 | [Python](python/) | Python 3.10 or later and one package, cryptography. |
 | [Go](go/) | Go 1.22 or later. Standard library only. |
 | [PHP](php/) | PHP 8.1 or later with sodium, which is bundled since 7.2. No packages. |
-| [Rust](rust/) | Rust 1.75 or later. Crates: ed25519-dalek, sha2, base64, subtle, tiny_http, serde_json. |
+| [Rust](rust/) | Rust 1.85 or later. Crates: hyper, hyper-util, http-body-util, tokio, ed25519-dalek, sha2, base64, subtle, serde_json. |
 | [Java](java/) | Java 17 or later and Maven. One library, Jackson, for JSON; Ed25519 is in the JDK. |
 | [C# / .NET](csharp/) | .NET 8 or later. One package, BouncyCastle.Cryptography, because .NET has no built-in Ed25519. |
 | [Ruby](ruby/) | Ruby 3.1 or later. One gem, webrick; Ed25519 comes from Ruby's own OpenSSL. |

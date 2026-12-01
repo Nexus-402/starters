@@ -8,7 +8,11 @@ declare(strict_types=1);
  *
  * Put `verify.php` beside this file, set four environment variables, route
  * every request to this file behind HTTPS, and publish its URL. Locally:
- * `php -S 0.0.0.0:8080 index.php`. `../starters_test.go` serves this exact
+ * `php -S 127.0.0.1:8080 index.php`, and ONLY locally: PHP's development server
+ * reads a whole body into memory before this file runs, so one request can
+ * stop it. In production use PHP-FPM behind a web server that limits a body
+ * to 10 MiB (nginx: `client_max_body_size 10m;`) and how long it may take to
+ * arrive. `../starters_test.go` serves this exact
  * file and drives it with the gateway's REAL signer.
  *
  * The gateway answers `initialize`, `tools/list` and notifications itself,

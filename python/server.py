@@ -61,6 +61,10 @@ def run_tool(tool: str, args: dict) -> tuple[int, dict]:
 
 
 class Handler(BaseHTTPRequestHandler):
+    # Seconds one read, or sending one answer, may take. Without this a caller
+    # that stops half way keeps its thread for ever.
+    timeout = 30
+
     def do_POST(self) -> None:  # noqa: N802 (the name http.server calls)
         length = int(self.headers.get("Content-Length") or 0)
         if length > MAX_BODY_BYTES:
@@ -130,6 +134,11 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+class Server(ThreadingHTTPServer):
+    # Connections waiting to be accepted. The default, 5, turns away a burst.
+    request_queue_size = 128
+
+
 if __name__ == "__main__":
     print(f"listening on :{PORT} for {REGISTERED_HOST}", flush=True)
-    ThreadingHTTPServer(("", PORT), Handler).serve_forever()
+    Server(("", PORT), Handler).serve_forever()

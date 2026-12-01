@@ -16,14 +16,34 @@
 
 mod verify;
 
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderMap, HeaderValue, ALLOW, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Value};
-use std::io::Read;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tiny_http::{Header, Method, Response, Server};
-use verify::{Endpoint, Request};
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
+use tokio::time::{sleep, timeout};
+use verify::Endpoint;
 
 /// The gateway's own cap on a request body. Anything larger did not come from it.
 const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
+// A stranger can open a connection and send bytes before anything is verified.
+// So only this many connections are served at once (the next one waits), and
+// each has DEADLINES, which a slow trickle of bytes does not extend. The
+// gateway opens at most 64 connections to you and gives a call 120 seconds.
+const MAX_CONNECTIONS: usize = 100;
+const HEADERS_DEADLINE: Duration = Duration::from_secs(10);
+const BODY_DEADLINE: Duration = Duration::from_secs(30);
+/// The whole connection, your tool and the answer included.
+const CONNECTION_DEADLINE: Duration = Duration::from_secs(180);
 
 /// YOUR TOOLS. `tool` is the last segment of the published name
 /// (`acme/text@v2/word_count` arrives as `word_count`).
@@ -53,25 +73,126 @@ fn required(name: &str) -> String {
     value
 }
 
-fn header(request: &tiny_http::Request, name: &str) -> String {
-    request
-        .headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
-        .unwrap_or_default()
+type Answer = Response<Full<Bytes>>;
+
+fn header<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("")
 }
 
-fn json_response(status: u16, proof: &str, body: Option<&Value>) -> Response<std::io::Cursor<Vec<u8>>> {
-    // The proof goes on EVERY answer to a verified request, errors included.
+/// The answer to a request that is NOT verified, so it carries no proof.
+fn refuse(status: StatusCode, body: &'static str) -> Answer {
+    let mut answer = Response::new(Full::from(body));
+    *answer.status_mut() = status;
+    answer
+}
+
+/// The proof goes on EVERY answer to a verified request, errors included.
+fn answer(status: u16, proof: &str, body: Option<&Value>) -> Answer {
     let bytes = body.map(|b| b.to_string().into_bytes()).unwrap_or_default();
-    Response::from_data(bytes)
-        .with_status_code(status)
-        .with_header(Header::from_bytes("Content-Type", "application/json").expect("static header"))
-        .with_header(Header::from_bytes("X-Nexus-Proof", proof).expect("the proof is ASCII"))
+    Response::builder()
+        .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+        .header(CONTENT_TYPE, "application/json")
+        .header("X-Nexus-Proof", proof)
+        .body(Full::from(bytes))
+        .expect("the proof is ASCII")
 }
 
-fn main() {
+/// Reads the body into ONE buffer, counting as it goes. It never holds more
+/// than the limit, whatever length the request claims and however small the
+/// pieces it arrives in.
+async fn read_body(mut body: Incoming) -> Result<Vec<u8>, StatusCode> {
+    let mut raw_body = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| StatusCode::BAD_REQUEST)?;
+        if let Some(data) = frame.data_ref() {
+            if raw_body.len() + data.len() > MAX_BODY_BYTES {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            raw_body.extend_from_slice(data);
+        }
+    }
+    Ok(raw_body)
+}
+
+async fn handle(request: Request<Incoming>, endpoints: &[Endpoint]) -> Answer {
+    if request.method() != Method::POST {
+        let mut not_allowed = refuse(StatusCode::METHOD_NOT_ALLOWED, "");
+        not_allowed.headers_mut().insert(ALLOW, HeaderValue::from_static("POST"));
+        return not_allowed;
+    }
+    let (head, body) = request.into_parts();
+    let raw_body = match timeout(BODY_DEADLINE, read_body(body)).await {
+        Ok(Ok(raw_body)) => raw_body,
+        Ok(Err(status)) => return refuse(status, ""),
+        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT, ""),
+    };
+
+    let inbound = verify::Request {
+        creator_key_header: header(&head.headers, "X-Nexus-Creator-Key"),
+        signature_header: header(&head.headers, "X-Nexus-Signature"),
+        timestamp_header: header(&head.headers, "X-Nexus-Timestamp"),
+        correlation_id: header(&head.headers, "X-Correlation-ID"),
+        raw_body: &raw_body,
+        method: head.method.as_str(),
+        // The request target exactly as sent: path plus query.
+        path_with_query: head.uri.path_and_query().map_or("/", |target| target.as_str()),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let mut verdict = Err("no public key".to_string());
+    for endpoint in endpoints {
+        verdict = endpoint.verify(&inbound, now);
+        if verdict.is_ok() {
+            break;
+        }
+    }
+    let proof = match verdict {
+        Ok(proof) => proof,
+        Err(reason) => {
+            // No detail in the body: a reason tells a prober how close they are.
+            eprintln!("refused: {reason}");
+            return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    };
+
+    // THE HELLO: the signed, empty-body check sent when you publish.
+    // Answer with the proof and run nothing.
+    if raw_body.is_empty() {
+        return answer(200, &proof, None);
+    }
+
+    let Ok(call) = serde_json::from_slice::<Value>(&raw_body) else {
+        return answer(400, &proof, Some(&json!({ "error": "body is not JSON" })));
+    };
+    // run_tool may block, so it runs on a thread of its own, never on one that
+    // serves connections.
+    let ran = tokio::task::spawn_blocking(move || {
+        let params = call.get("params").cloned().unwrap_or(Value::Null);
+        let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+        let tool = name.rsplit('/').next().unwrap_or("");
+        let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+        run_tool(tool, &args)
+    });
+    match ran.await {
+        Ok((status, result)) => answer(status, &proof, Some(&result)),
+        // run_tool panicked: your tool's failure, so the caller is refunded.
+        Err(_) => answer(500, &proof, Some(&json!({ "error": "the tool failed" }))),
+    }
+}
+
+async fn serve(stream: TcpStream, endpoints: Arc<Vec<Endpoint>>) {
+    let service = service_fn(|request| async { Ok::<_, Infallible>(handle(request, &endpoints).await) });
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(HEADERS_DEADLINE)
+        // One request per connection, so an idle one does not keep its place.
+        .keep_alive(false)
+        .serve_connection(TokioIo::new(stream), service);
+    // An error here is the connection itself failing: there is no one to tell.
+    let _ = timeout(CONNECTION_DEADLINE, connection).await;
+}
+
+#[tokio::main]
+async fn main() {
     let port = std::env::var("PORT").unwrap_or_else(|_| "8080".into());
     let registered_host = required("NEXUS_REGISTERED_HOST");
     let creator_key = required("NEXUS_CREATOR_KEY");
@@ -84,76 +205,28 @@ fn main() {
             public_key_base64: key.trim().to_string(),
         })
         .collect();
+    let endpoints = Arc::new(endpoints);
 
-    let server = Server::http(format!("0.0.0.0:{port}")).expect("listen");
+    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await.expect("listen");
     println!("listening on :{port} for {registered_host}");
 
-    for mut request in server.incoming_requests() {
-        if *request.method() != Method::Post {
-            let _ = request.respond(Response::empty(405).with_header(Header::from_bytes("Allow", "POST").expect("static header")));
-            continue;
-        }
-        let mut raw_body = Vec::new();
-        let read = request.as_reader().take(MAX_BODY_BYTES as u64 + 1).read_to_end(&mut raw_body);
-        if read.is_err() || raw_body.len() > MAX_BODY_BYTES {
-            let _ = request.respond(Response::empty(413));
-            continue;
-        }
-
-        let (creator_key_header, signature, timestamp, correlation_id) = (
-            header(&request, "X-Nexus-Creator-Key"),
-            header(&request, "X-Nexus-Signature"),
-            header(&request, "X-Nexus-Timestamp"),
-            header(&request, "X-Correlation-ID"),
-        );
-        let method = request.method().as_str().to_string();
-        // The request target exactly as sent: path plus query.
-        let target = request.url().to_string();
-        let inbound = Request {
-            creator_key_header: &creator_key_header,
-            signature_header: &signature,
-            timestamp_header: &timestamp,
-            correlation_id: &correlation_id,
-            raw_body: &raw_body,
-            method: &method,
-            path_with_query: &target,
-        };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let mut verdict = Err("no public key".to_string());
-        for endpoint in &endpoints {
-            verdict = endpoint.verify(&inbound, now);
-            if verdict.is_ok() {
-                break;
+    let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        // Take a place BEFORE accepting; it is given back when the connection ends.
+        let place = Arc::clone(&places).acquire_owned().await.expect("never closed");
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let endpoints = Arc::clone(&endpoints);
+                tokio::spawn(async move {
+                    serve(stream, endpoints).await;
+                    drop(place);
+                });
+            }
+            Err(error) => {
+                // Too many open files, for example: let some close first.
+                eprintln!("accept: {error}");
+                sleep(Duration::from_millis(100)).await;
             }
         }
-        let proof = match verdict {
-            Ok(proof) => proof,
-            Err(reason) => {
-                // No detail in the body: a reason tells a prober how close they are.
-                eprintln!("refused: {reason}");
-                let _ = request.respond(Response::from_string("unauthorized").with_status_code(401));
-                continue;
-            }
-        };
-
-        // THE HELLO: the signed, empty-body check sent when you publish.
-        // Answer with the proof and run nothing.
-        if raw_body.is_empty() {
-            let _ = request.respond(json_response(200, &proof, None));
-            continue;
-        }
-
-        let response = match serde_json::from_slice::<Value>(&raw_body) {
-            Err(_) => json_response(400, &proof, Some(&json!({ "error": "body is not JSON" }))),
-            Ok(call) => {
-                let params = call.get("params").cloned().unwrap_or(Value::Null);
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let tool = name.rsplit('/').next().unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                let (status, result) = run_tool(tool, &args);
-                json_response(status, &proof, Some(&result))
-            }
-        };
-        let _ = request.respond(response);
     }
 }

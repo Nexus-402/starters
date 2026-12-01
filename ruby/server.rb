@@ -23,6 +23,16 @@ require_relative "verify"
 # The gateway's own cap on a request body. Anything larger did not come from it.
 MAX_BODY_BYTES = 10 * 1024 * 1024
 
+# A stranger can open a connection and send bytes before anything is verified.
+# So only this many connections are served at once (the next one waits), and
+# each has deadlines. WEBrick's own RequestTimeout covers ONE read at a time,
+# which a slow trickle of bytes never reaches; the other two cover all the
+# headers and the whole body. The gateway opens at most 64 connections to you.
+MAX_CONNECTIONS = 100
+READ_SECONDS = 10
+HEADERS_SECONDS = 10
+BODY_SECONDS = 30
+
 def required(name)
   value = ENV.fetch(name, "").strip
   abort "#{name} is not set" if value.empty?
@@ -61,6 +71,42 @@ def answer(response, status, proof, body)
   response.body = body.nil? ? "" : JSON.generate(body)
 end
 
+class DeadlineRequest < WEBrick::HTTPRequest
+  def parse(socket = nil)
+    WEBrick::Utils.timeout(HEADERS_SECONDS, WEBrick::HTTPStatus::RequestTimeout) { super }
+  end
+
+  # One request per connection. An idle one would keep its place, and before
+  # WEBrick reuses a connection it READS whatever is left of the last body,
+  # however large; a connection it will close is closed without that.
+  def keep_alive?
+    false
+  end
+
+  # The raw body, or nil once it passes the limit. `body` with a block hands
+  # over each piece, at most 64 KiB and chunked encoding decoded, and keeps
+  # none of it; without a block it keeps them all, however many there are.
+  def body_within(limit)
+    return nil if self["content-length"].to_i > limit
+
+    raw_body = String.new(encoding: Encoding::BINARY)
+    WEBrick::Utils.timeout(BODY_SECONDS, WEBrick::HTTPStatus::RequestTimeout) do
+      body do |piece|
+        return nil if raw_body.bytesize + piece.bytesize > limit
+
+        raw_body << piece
+      end
+    end
+    raw_body
+  end
+end
+
+class EndpointServer < WEBrick::HTTPServer
+  def create_request(config)
+    DeadlineRequest.new(config)
+  end
+end
+
 class Endpoint < WEBrick::HTTPServlet::AbstractServlet
   def do_GET(_request, response) # rubocop:disable Naming/MethodName
     response.status = 405
@@ -68,8 +114,8 @@ class Endpoint < WEBrick::HTTPServlet::AbstractServlet
   end
 
   def do_POST(request, response) # rubocop:disable Naming/MethodName
-    raw_body = (request.body || "").b
-    if raw_body.bytesize > MAX_BODY_BYTES
+    raw_body = request.body_within(MAX_BODY_BYTES)
+    if raw_body.nil?
       response.status = 413
       return
     end
@@ -115,10 +161,11 @@ class Endpoint < WEBrick::HTTPServlet::AbstractServlet
   end
 end
 
-server = WEBrick::HTTPServer.new(
+server = EndpointServer.new(
   Port: PORT,
   BindAddress: "0.0.0.0",
-  MaxRequestBodySize: MAX_BODY_BYTES,
+  MaxClients: MAX_CONNECTIONS,
+  RequestTimeout: READ_SECONDS,
   # Request lines carry paths and queries a caller chose; keep them out.
   AccessLog: [],
   Logger: WEBrick::Log.new($stderr, WEBrick::Log::WARN)
